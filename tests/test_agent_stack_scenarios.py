@@ -444,6 +444,195 @@ class SkillSynchronizationScenarios(unittest.TestCase):
             self.assertEqual(["unchanged:inspect-change"], sync_skills.sync(source, target, force=False))
             self.assertEqual([], sync_skills.check(source, target))
 
+    def test_77_file_skill_copies_exact_bytes_through_cli_and_checks(self) -> None:
+        """A 77-file skill is inside the new bounded portable mirror window."""
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            skill = source / "inspect-change"
+            for index in range(76):
+                path = skill / f"references/group-{index % 4}" / f"file-{index:03d}.bin"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(bytes((index, 0, 255)) + b"CRLF\r\n" * 500)
+            target = root / ".claude" / "skills"
+            command = [sys.executable, str(ROOT / "scripts/sync_skills.py")]
+            for mode, expected in (("sync", "copied:inspect-change"), ("sync", "unchanged:inspect-change"), ("check", "skills-in-sync")):
+                done = subprocess.run(command + [mode, "--project-root", str(root), "--json"],
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                self.assertEqual({"ok": True, "items": [expected]}, json.loads(done.stdout))
+            self.assertEqual(77, len(sync_skills.skill_files(skill)))
+            before = {p.relative_to(skill): p.read_bytes() for p in sync_skills.skill_files(skill)}
+            mirror = target / "inspect-change"
+            after = {p.relative_to(mirror): p.read_bytes() for p in sync_skills.skill_files(mirror)}
+            self.assertEqual(before, after)
+
+    def test_late_target_conflict_preserves_earlier_missing_skill_and_extras(self) -> None:
+        """A late conflict is detected before a lexically earlier copy lands."""
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            late = source / "z-late"
+            late.mkdir()
+            (late / "SKILL.md").write_bytes(b"canonical")
+            target = root / ".claude" / "skills"
+            (target / "z-late").mkdir(parents=True)
+            (target / "z-late" / "SKILL.md").write_bytes(b"local divergence")
+            (target / "extra").mkdir()
+            (target / "extra" / "SKILL.md").write_bytes(b"keep extra")
+            with self.assertRaisesRegex(ValueError, "divergent target preserved: z-late"):
+                sync_skills.sync(source, target, force=False)
+            self.assertFalse((target / "inspect-change").exists())
+            self.assertEqual({"z-late", "extra"}, {p.name for p in target.iterdir()})
+            self.assertEqual(b"local divergence", (target / "z-late" / "SKILL.md").read_bytes())
+            self.assertEqual(b"keep extra", (target / "extra" / "SKILL.md").read_bytes())
+
+    def test_late_file_cap_and_source_link_preflight_before_target_mkdir(self) -> None:
+        """Even an earlier valid source cannot create a target before all sources validate."""
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            late = source / "z-late"
+            late.mkdir()
+            (late / "SKILL.md").write_bytes(b"canonical")
+            target = root / ".claude" / "skills"
+            for index in range(sync_skills.MAX_FILES_PER_SKILL):
+                (late / f"file-{index}").write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "skill file cap exceeded: z-late"):
+                sync_skills.sync(source, target, force=False)
+            self.assertFalse(target.parent.exists())
+            for file in late.iterdir():
+                if file.name != "SKILL.md":
+                    file.unlink()
+            try:
+                (late / "linked").symlink_to(source / "inspect-change" / "SKILL.md")
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {type(exc).__name__}")
+            with self.assertRaisesRegex(ValueError, "symlinked skill entry"):
+                sync_skills.sync(source, target, force=False)
+            self.assertFalse(target.parent.exists())
+
+    def test_shared_byte_cap_counts_late_source_and_matched_target_before_writes(self) -> None:
+        """Individual files fit, but cumulative inventory cannot exceed the shared cap."""
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = root / ".agents" / "skills"
+            for name in ("a-new", "z-late"):
+                (source / name).mkdir(parents=True)
+                (source / name / "SKILL.md").write_bytes(b"1234567890")
+            target = root / ".claude" / "skills"
+            with mock.patch.object(sync_skills, "MAX_BATCH_BYTES", 19):
+                with self.assertRaisesRegex(ValueError, "batch byte cap exceeded"):
+                    sync_skills.sync(source, target, force=False)
+                self.assertFalse(target.parent.exists())
+                with self.assertRaisesRegex(ValueError, "batch byte cap exceeded"):
+                    sync_skills.manifest(source)
+            (target / "z-late").mkdir(parents=True)
+            (target / "z-late" / "SKILL.md").write_bytes(b"1234567890")
+            with mock.patch.object(sync_skills, "MAX_BATCH_BYTES", 29):
+                with self.assertRaisesRegex(ValueError, "batch byte cap exceeded"):
+                    sync_skills.sync(source, target, force=False)
+                self.assertFalse((target / "a-new").exists())
+                self.assertEqual({"z-late"}, {p.name for p in target.iterdir()})
+                self.assertEqual(["invalid:z-late:ValueError", "missing:a-new"], sync_skills.check(source, target))
+
+    def test_prospective_mirror_byte_cap_is_idempotent_at_boundary(self) -> None:
+        """An initially absent mirror must not be written if its own check would fail."""
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = root / ".agents" / "skills"
+            skill = source / "example"
+            skill.mkdir(parents=True)
+            content = skill / "SKILL.md"
+            content.write_bytes(b"01234567890")
+            target = root / ".claude" / "skills"
+            with mock.patch.object(sync_skills, "MAX_BATCH_BYTES", 20):
+                with self.assertRaisesRegex(ValueError, "projected mirror batch byte cap exceeded"):
+                    sync_skills.sync(source, target, force=False)
+                self.assertFalse(target.parent.exists())
+                content.write_bytes(b"0123456789")
+                self.assertEqual(["copied:example"], sync_skills.sync(source, target, force=False))
+                self.assertEqual([], sync_skills.check(source, target))
+                self.assertEqual(["unchanged:example"], sync_skills.sync(source, target, force=False))
+
+    def test_projected_target_cap_rejects_before_copy_preserving_extras(self) -> None:
+        """Do not create a mirror which immediately exceeds its own inventory cap."""
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            target = root / ".claude" / "skills"
+            target.mkdir(parents=True)
+            for index in range(sync_skills.MAX_TARGET_ENTRIES):
+                (target / f"extra-{index:03d}").mkdir()
+            with self.assertRaisesRegex(ValueError, "projected target entry cap exceeded"):
+                sync_skills.sync(source, target, force=False)
+            self.assertEqual(sync_skills.MAX_TARGET_ENTRIES, len(list(target.iterdir())))
+            self.assertFalse((target / "inspect-change").exists())
+
+    def test_change_to_earlier_source_during_late_preflight_is_detected_before_target_mkdir(self) -> None:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            late = source / "z-late"
+            late.mkdir()
+            (late / "SKILL.md").write_bytes(b"canonical")
+            target = root / ".claude" / "skills"
+            earlier = source / "inspect-change" / "SKILL.md"
+            digest = sync_skills.tree_digest
+            changed = False
+
+            def mutate_after_late(path, *, budget=None):
+                nonlocal changed
+                result = digest(path, budget=budget)
+                if path == late and not changed:
+                    earlier.write_bytes(b"edited after earlier inventory")
+                    changed = True
+                return result
+
+            with mock.patch.object(sync_skills, "tree_digest", side_effect=mutate_after_late):
+                with self.assertRaisesRegex(ValueError, "changed during synchronization preflight: inspect-change"):
+                    sync_skills.sync(source, target, force=False)
+            self.assertTrue(changed)
+            self.assertFalse(target.parent.exists())
+
+    def test_late_matched_target_file_cap_stops_before_earlier_copy(self) -> None:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            late = source / "z-late"
+            late.mkdir()
+            (late / "SKILL.md").write_bytes(b"canonical")
+            target = root / ".claude" / "skills"
+            prior = target / "z-late"
+            prior.mkdir(parents=True)
+            for index in range(sync_skills.MAX_FILES_PER_SKILL + 1):
+                (prior / f"file-{index}").write_bytes(b"keep")
+            with self.assertRaisesRegex(ValueError, "skill file cap exceeded: z-late"):
+                sync_skills.sync(source, target, force=False)
+            self.assertFalse((target / "inspect-change").exists())
+            self.assertEqual(sync_skills.MAX_FILES_PER_SKILL + 1, len(list(prior.iterdir())))
+
+    def test_late_matched_target_link_refused_before_earlier_copy(self) -> None:
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = self.make_source(root)
+            late = source / "z-late"
+            late.mkdir()
+            (late / "SKILL.md").write_bytes(b"canonical")
+            target = root / ".claude" / "skills"
+            target.mkdir(parents=True)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "SKILL.md").write_bytes(b"outside")
+            try:
+                (target / "z-late").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {type(exc).__name__}")
+            with self.assertRaisesRegex(ValueError, "divergent target preserved: z-late"):
+                sync_skills.sync(source, target, force=False)
+            self.assertFalse((target / "inspect-change").exists())
+            self.assertEqual(b"outside", (outside / "SKILL.md").read_bytes())
+
     def test_maintainer_must_explicitly_replace_or_preserve_skill_drift(self) -> None:
         """A maintainer cannot silently overwrite edits in a host-specific mirror."""
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
@@ -468,7 +657,7 @@ class SkillSynchronizationScenarios(unittest.TestCase):
             previous = b"locally reviewed previous copy\n"
             destination.write_bytes(previous)
 
-            def fail_after_partial_copy(_source: Path, staged: Path) -> None:
+            def fail_after_partial_copy(_source: Path, staged: Path, *, budget=None) -> None:
                 staged.mkdir(parents=True)
                 (staged / "SKILL.md").write_text("partial replacement\n", encoding="utf-8")
                 raise OSError("synthetic staging failure")

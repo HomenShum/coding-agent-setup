@@ -20,3 +20,26 @@
   advertised argv in a scenario.
 - Caveats: project-specific skills still require their own source and license
   review.
+
+## 2026-12-29 — Validate the entire skill mirror batch before copying
+
+- Candidate only: the canonical/local installed skill trees are unchanged.
+- User outcome: a 77-file skill can enter the portable mirror without silently
+  leaving an earlier valid skill copied when a later entry exceeds a cap or
+  has a detectable divergent target.
+- Source: observed skill file-count ceiling and late-conflict partial sync.
+- Files: `scripts/sync_skills.py`, skill synchronization scenarios in
+  `tests/test_agent_stack_scenarios.py`, and `docs/skills-plugins-hooks.md`.
+- Verification: disposable exact-byte 77-file copy/check and no-target-write
+  controls for late conflicts, links, source/target caps and mutation during
+  preflight; existing idempotence, preservation and rollback scenarios retained.
+- Limits: one bounded read-only plan preflight and recheck, not transactional
+  batch rollback or concurrent-writer isolation. No forces or real host
+  operations are required for the new successful path.
+
+## 2026-12-29 — Keep an admitted mirror inside the next check budget
+
+- Reject a projected mirror larger than the shared source/target budget before
+  any writes, even when all destinations are initially missing.
+- Regression: 11 source bytes at a 20-byte combined cap fails without mkdir;
+  exactly 10 bytes copies, checks and repeats unchanged.
