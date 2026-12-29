@@ -54,3 +54,28 @@
   scenarios. The receipt reports unresolved setup without a readiness claim.
 - Limits: no automatic merges, overwrite, rollback, host activation or global
   configuration; local stable-parent filesystem assumptions are documented.
+
+## 2026-12-29 — Prove an exact-base disposable landing race
+
+- Candidate only: no production merge launcher or publication.
+- User outcome: distinguish isolated candidate preparation and independent review
+  from serialized, exact-base fixture landing before adapting a real queue.
+- Source: bounded planner-worker-judge workflow and the user's Dec. 28
+  [parallel coordination reference](https://x.com/poteto/status/2137749795133354178).
+- Files: `tests/test_landing_queue_fixture.py`; `docs/preflight-and-continuity.md`.
+- Verification: the dedicated unittest discovery command in the guide passed
+  eight scenarios on a POSIX fixture using real Git commits, exact old-SHA
+  compare-and-swap, independent synthetic receipts, stale and competing
+  candidates, and isolated core scope.
+- Limits: test-only single-candidate fixture; no genuine identity authentication,
+  installed scheduler, remote merge, batch bisection or publication authority.
+
+## 2026-12-29 — Reconcile a committed fixture request without replaying writes
+
+- Require the allowed file's actual Git tree mode to be regular 100644, even
+  if a symlink's stored bytes pass the content check.
+- Use a single expected-old ref transaction plus previously absent request
+  marker, then read back exact immutable envelope instead of guessing from HEAD.
+- Verify post-return interruption, volatile pin loss, later head advance,
+  mismatched/reused IDs, missing marker, and competing transaction rejection.
+- Test-only; not crash/power-loss durability or authenticated production authority.

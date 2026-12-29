@@ -27,9 +27,25 @@ python scripts/sync_skills.py sync --project-root /path/to/project
 python scripts/sync_skills.py check --project-root /path/to/project
 ```
 
-The tool bounds skill and file counts, rejects symlinks, verifies content
-digests, and preserves divergent targets unless `--force` is explicit. `check`
-also fails on a host-only extra skill. `sync` and `remove` report that extra as
+The tool bounds the canonical tree to 64 skills, 128 files and 256 total
+entries per skill, 1 MiB per file, and 64 MiB aggregate content per inventory
+pass. Matched existing target files share the source inventory byte budget;
+extras are counted but not traversed. `sync` checks the complete source and all
+matched targets, including projected target entry count (128) and final
+source-plus-mirror content (canonical source at most 32 MiB), and repeats
+the bounded observation before creating the target root or copying any skill.
+A detectable late cap, link or non-forced conflict therefore leaves earlier
+missing targets untouched. It rejects symlinks and non-directory destinations,
+verifies exact byte digests, and preserves divergent directories unless
+`--force` is explicit.
+
+The copy and repeat checks also have separate shared 64 MiB budgets across the
+batch (at most seven content-reading passes, 448 MiB admitted content in total;
+bounded overflow detection may read one additional byte before rejecting).
+This is not a filesystem transaction or a lock against other writers. If a
+source, target or I/O changes after preflight, the tool may stop after earlier
+successful copies; inspect and rerun the batch rather than assuming rollback.
+`check` also fails on a host-only extra skill. `sync` and `remove` report that extra as
 `preserved-extra:<name>` and never delete it implicitly; migrate or remove it
 only after an owner decides which source is canonical. Use `remove` only when
 the generated copy still matches the canonical source.
